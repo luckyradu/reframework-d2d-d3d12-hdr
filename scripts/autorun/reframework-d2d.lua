@@ -19,6 +19,37 @@ re.on_draw_ui(
             cfg.max_update_rate = value 
         end
 
+        local hdr = d2d.detail.get_hdr()
+
+        if imgui.collapsing_header("HDR") then
+            imgui.text("Back buffer: " .. (hdr.format or "not known yet"))
+
+            local drawn_as = hdr.mode or "not known yet"
+            if hdr.detected ~= nil and hdr.detected ~= hdr.mode then
+                drawn_as = drawn_as .. " (" .. hdr.detected .. " detected)"
+            end
+            imgui.text("Drawing as: " .. drawn_as)
+
+            -- What a script's 0xFFFFFFFF is worth: 203 nits in HDR10 is BT.2408's graphics white, and 80 is
+            -- scRGB's own white. Tune it until the overlay matches the game's own UI.
+            local changed_white, white = imgui.slider_float("White (nits)", cfg.hdr_white or hdr.white_nits or 203, 40, 1000)
+            if changed_white then
+                cfg.hdr_white = white
+                d2d.detail.set_hdr_white(white)
+            end
+
+            local changed_mode, mode = imgui.combo("Color space", cfg.hdr_mode or "auto", {
+                auto = "Auto",
+                sdr = "SDR (sRGB)",
+                scrgb = "scRGB (linear)",
+                hdr10 = "HDR10 (PQ, BT.2020)"
+            })
+            if changed_mode then
+                cfg.hdr_mode = mode
+                d2d.detail.set_hdr_mode(mode)
+            end
+        end
+
         local last_error = d2d.detail.get_last_error()
         if last_error ~= "" then
             imgui.text("Last Script Error:")
@@ -33,6 +64,15 @@ d2d.register(
             cfg = {
                 max_update_rate = d2d.detail.get_max_updaterate() 
             }
+        end
+
+        -- The renderer is new here, so it starts over: hand it the HDR settings saved last time.
+        if cfg.hdr_mode then
+            d2d.detail.set_hdr_mode(cfg.hdr_mode)
+        end
+
+        if cfg.hdr_white then
+            d2d.detail.set_hdr_white(cfg.hdr_white)
         end
     end,
     function()

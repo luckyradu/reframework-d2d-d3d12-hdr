@@ -27,6 +27,13 @@ struct Plugin {
     bool renderer_failed{}; // retried after a device reset
     std::atomic<int> surface_width{};
     std::atomic<int> surface_height{};
+    std::atomic<int> hdr_mode{-1}; // -1: whatever the swap chain is in
+    std::atomic<float> hdr_white{};
+    // What the renderer last reported, kept here so scripts and the menu can read it from any thread.
+    std::atomic<int> hdr_detected{-1};
+    std::atomic<int> hdr_active{-1};
+    std::atomic<int> hdr_format{}; // a DXGI_FORMAT
+    std::atomic<float> hdr_white_nits{};
     std::vector<sol::protected_function> draw_fns{}; // under the Lua lock
     std::vector<sol::protected_function> init_fns{}; // under the Lua lock
     std::atomic<bool> has_draw_fns{};                // read by the render thread
@@ -103,6 +110,26 @@ auto get_d2d_max_updaterate() {
 }
 auto set_d2d_max_updaterate(double hz) {
     g_plugin->d2d_update_interval = std::chrono::duration<double>{1.0 / hz};
+}
+
+// -1 for auto, otherwise an HdrMode. Names rather than numbers, so scripts say what they mean.
+int parse_hdr_mode(const char* name) {
+    const std::string_view mode{name != nullptr ? name : ""};
+
+    if (mode.empty() || mode == "auto") {
+        return -1;
+    }
+    if (mode == "sdr") {
+        return (int)HdrMode::Sdr;
+    }
+    if (mode == "scrgb") {
+        return (int)HdrMode::Linear;
+    }
+    if (mode == "hdr10") {
+        return (int)HdrMode::Hdr10;
+    }
+
+    throw std::runtime_error{"expected \"auto\", \"sdr\", \"scrgb\" or \"hdr10\""};
 }
 
 // Lua only sees images as small handles, so dropped ones could stay alive for hours. Collect when enough image
@@ -221,6 +248,32 @@ void on_ref_lua_state_created(lua_State* l) try {
     detail["get_max_updaterate"] = []() { return get_d2d_max_updaterate(); };
     detail["set_max_updaterate"] = [](double fps) { set_d2d_max_updaterate(fps); };
     detail["get_last_error"] = []() { return get_last_script_error(); };
+    detail["get_hdr"] = [](sol::this_state s) {
+        sol::state_view lua{s};
+        auto table = lua.create_table();
+
+        const auto override_mode = g_plugin->hdr_mode.load();
+        table["override"] = override_mode < 0 ? "auto" : hdr_mode_name(override_mode);
+
+        // Whatever the render thread last saw; nothing here until the first frame has been drawn.
+        const auto detected = g_plugin->hdr_detected.load();
+        const auto active = g_plugin->hdr_active.load();
+
+        if (active >= 0) {
+            table["mode"] = hdr_mode_name(active);
+            table["white_nits"] = g_plugin->hdr_white_nits.load();
+        }
+
+        if (detected >= 0) {
+            table["detected"] = hdr_mode_name(detected);
+            table["format"] = dxgi_format_name((DXGI_FORMAT)g_plugin->hdr_format.load());
+        }
+
+        return table;
+    };
+    // Stored for the render thread to hand to the renderer: it alone owns it.
+    detail["set_hdr_mode"] = [](const char* mode) { g_plugin->hdr_mode = parse_hdr_mode(mode); };
+    detail["set_hdr_white"] = [](float nits) { g_plugin->hdr_white = nits; };
     d2d["detail"] = detail;
     d2d["register"] = [](sol::protected_function init_fn, sol::protected_function draw_fn) {
         g_plugin->init_fns.emplace_back(init_fn);
@@ -365,11 +418,16 @@ void on_ref_lua_state_destroyed(lua_State* l) try {
     API::get()->log_error("[reframework-d2d] [on_ref_lua_state_destroyed] %s", e.what());
 }
 
-void on_ref_device_reset() try {
+// The renderer, and what it was built for. The next frame makes a new one if scripts are drawing.
+void release_renderer() {
     g_plugin->has_renderer = false;
     g_plugin->drawlist.clear();
     g_plugin->d2d = nullptr;
     g_plugin->d3d12.reset();
+}
+
+void on_ref_device_reset() try {
+    release_renderer();
     g_plugin->renderer_failed = false;
 } catch (const std::exception& e) {
     handle_error_message(e.what());
@@ -384,12 +442,22 @@ void on_ref_frame() try {
         return;
     }
 
+    auto renderer_data = API::get()->param()->renderer_data;
+
+    if (renderer_data == nullptr) {
+        return;
+    }
+
+    // The game can replace its swap chain, when HDR or the display mode changes for one: all of this is bound to it.
+    if (g_plugin->d3d12 != nullptr && !g_plugin->d3d12->target_matches((IDXGISwapChain*)renderer_data->swapchain)) {
+        release_renderer();
+    }
+
     if (g_plugin->d3d12 == nullptr) {
         if (g_plugin->renderer_failed) {
             return;
         }
 
-        auto renderer_data = API::get()->param()->renderer_data;
         try {
             g_plugin->d3d12 = std::make_unique<D3D12Renderer>((IDXGISwapChain*)renderer_data->swapchain,
                 (ID3D12Device*)renderer_data->device, (ID3D12CommandQueue*)renderer_data->command_queue);
@@ -408,6 +476,16 @@ void on_ref_frame() try {
         g_plugin->needs_init = true;
         g_plugin->has_renderer = true;
     }
+
+    // Scripts and the menu set these from any thread; the renderer is this thread's to touch.
+    g_plugin->d3d12->set_hdr_mode(g_plugin->hdr_mode);
+    g_plugin->d3d12->set_hdr_white(g_plugin->hdr_white);
+
+    const auto hdr = g_plugin->d3d12->hdr_info();
+    g_plugin->hdr_detected = hdr.detected;
+    g_plugin->hdr_active = hdr.mode;
+    g_plugin->hdr_format = (int)hdr.format;
+    g_plugin->hdr_white_nits = hdr.white_nits;
 
     // Just return if we need init since its not ready yet.
     if (g_plugin->needs_init) {

@@ -6,6 +6,8 @@
 
 #include <d3dcompiler.h>
 
+#include "reframework/API.hpp"
+
 #include "d3d12/D3D12Shaders.hpp"
 #include "d3d12/D3D12Util.hpp"
 
@@ -16,7 +18,56 @@ constexpr UINT64 MIN_UPLOAD_BUFFER_SIZE = 256 * 1024;
 // Bigger ones are one-offs (an image's first upload): not kept.
 constexpr UINT64 MAX_SPARE_BUFFER_SIZE = 16 * 1024 * 1024;
 constexpr size_t MAX_SPARE_BUFFERS = 4;
+
+HdrMode mode_for(DXGI_FORMAT format, bool hdr10_supported) {
+    // RGBA16 is scRGB wherever it turns up, even on an SDR display: DXGI and DXVK both present it as one.
+    if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        return HdrMode::Linear;
+    }
+
+    // Nothing but HDR10 uses 10 bits per channel in practice, and no DXGI version can be asked which color space a
+    // swap chain is in: what it supports has to decide, which is what a game switches to when it turns HDR on. A
+    // game that leaves its 10 bit back buffer in place with HDR off is drawn as HDR10 then, so set_hdr_mode("sdr")
+    // is there for it.
+    if (format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr10_supported) {
+        return HdrMode::Hdr10;
+    }
+
+    return HdrMode::Sdr;
+}
 } // namespace
+
+const char* hdr_mode_name(int mode) {
+    switch ((HdrMode)mode) {
+    case HdrMode::Linear:
+        return "scRGB";
+    case HdrMode::Hdr10:
+        return "HDR10";
+    default:
+        return "SDR";
+    }
+}
+
+const char* dxgi_format_name(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+        return "R8G8B8A8_UNORM";
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return "R8G8B8A8_UNORM_SRGB";
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+        return "B8G8R8A8_UNORM";
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return "B8G8R8A8_UNORM_SRGB";
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return "R10G10B10A2_UNORM";
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+        return "R11G11B10_FLOAT";
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return "R16G16B16A16_FLOAT";
+    default:
+        return "unknown";
+    }
+}
 
 D3D12Renderer::D3D12Renderer(IDXGISwapChain* swapchain_, ID3D12Device* device_, ID3D12CommandQueue* cmd_queue_)
     : m_swapchain{(IDXGISwapChain3*)swapchain_}
@@ -56,11 +107,7 @@ D3D12Renderer::D3D12Renderer(IDXGISwapChain* swapchain_, ID3D12Device* device_, 
             throw std::runtime_error{"Failed to create command context"};
         }
 
-        if (FAILED(m_swapchain->GetBuffer((UINT)i, IID_PPV_ARGS(&m_backbuffers[i])))) {
-            throw std::runtime_error{"Failed to get back buffer"};
-        }
-
-        m_device->CreateRenderTargetView(m_backbuffers[i].Get(), nullptr, get_cpu_rtv(i));
+        create_backbuffer(i);
     }
 
     auto backbuffer_desc = m_backbuffers[0]->GetDesc();
@@ -73,7 +120,100 @@ D3D12Renderer::D3D12Renderer(IDXGISwapChain* swapchain_, ID3D12Device* device_, 
     m_textures = std::make_unique<GpuTextures>(m_device.Get(), *m_srvs, *m_retire);
     m_d2d = std::make_unique<D2DPainter>(m_width, m_height);
 
-    create_pipeline(backbuffer_desc.Format);
+    m_rtv_format = backbuffer_desc.Format;
+    create_pipeline(m_rtv_format);
+
+    // No DXGI version can be asked which color space the swap chain is in, so find out which ones it supports.
+    detect_target(true);
+}
+
+void D3D12Renderer::create_backbuffer(int index) {
+    if (FAILED(m_swapchain->GetBuffer((UINT)index, IID_PPV_ARGS(&m_backbuffers[index])))) {
+        throw std::runtime_error{"Failed to get back buffer"};
+    }
+
+    m_device->CreateRenderTargetView(m_backbuffers[index].Get(), nullptr, get_cpu_rtv((UINT)index));
+}
+
+// What the back buffer holds depends on the game's settings: it turns HDR on and off while it runs.
+void D3D12Renderer::detect_target(bool query_support) {
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+
+    if (FAILED(m_swapchain->GetDesc1(&desc))) {
+        return;
+    }
+
+    if (query_support) {
+        UINT support{};
+        m_hdr10_supported = SUCCEEDED(m_swapchain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support)) &&
+                            support != 0;
+    }
+
+    const auto mode = (int)mode_for(desc.Format, m_hdr10_supported);
+
+    if (mode != m_detected_mode.exchange(mode)) {
+        log_target();
+    }
+}
+
+int D3D12Renderer::active_mode() const {
+    const auto override_mode = m_mode_override.load();
+
+    return override_mode >= 0 ? override_mode : m_detected_mode.load();
+}
+
+float D3D12Renderer::active_white_nits(int mode) const {
+    const auto override_nits = m_white_override.load();
+
+    if (override_nits > 0.0f) {
+        return override_nits;
+    }
+
+    // scRGB's unit is 80 nits, so that's where its white is. HDR10 has no unit: BT.2408's graphics white.
+    return mode == (int)HdrMode::Linear ? 80.0f : 203.0f;
+}
+
+void D3D12Renderer::log_target() const {
+    const auto mode = active_mode();
+
+    reframework::API::get()->log_info(
+        "[reframework-d2d] Back buffer %s: drawing as %s with %g nits of white", dxgi_format_name(m_rtv_format), hdr_mode_name(mode),
+        active_white_nits(mode));
+}
+
+void D3D12Renderer::set_hdr_mode(int mode) {
+    if (m_mode_override.exchange(mode) != mode) {
+        log_target();
+    }
+}
+
+void D3D12Renderer::set_hdr_white(float nits) {
+    m_white_override = std::clamp(nits, 0.0f, 10000.0f);
+}
+
+D3D12Renderer::HdrInfo D3D12Renderer::hdr_info() const {
+    HdrInfo info{};
+
+    info.mode = active_mode();
+    info.detected = m_detected_mode.load();
+    info.format = m_rtv_format;
+    info.white_nits = active_white_nits(info.mode);
+
+    return info;
+}
+
+bool D3D12Renderer::target_matches(IDXGISwapChain* swapchain) const {
+    if (swapchain != static_cast<IDXGISwapChain*>(m_swapchain.Get())) {
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+
+    if (FAILED(m_swapchain->GetDesc(&desc))) {
+        return false;
+    }
+
+    return desc.BufferDesc.Format == m_rtv_format && desc.BufferCount == (UINT)m_cmd_contexts.size();
 }
 
 D3D12Renderer::~D3D12Renderer() {
@@ -95,7 +235,7 @@ void D3D12Renderer::create_pipeline(DXGI_FORMAT rtv_format) {
     desc_range.RegisterSpace = 0;
     desc_range.OffsetInDescriptorsFromTableStart = 0;
 
-    D3D12_ROOT_PARAMETER root_params[2]{};
+    D3D12_ROOT_PARAMETER root_params[3]{};
     root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     root_params[0].Constants.ShaderRegister = 0;
     root_params[0].Constants.RegisterSpace = 0;
@@ -106,6 +246,13 @@ void D3D12Renderer::create_pipeline(DXGI_FORMAT rtv_format) {
     root_params[1].DescriptorTable.NumDescriptorRanges = 1;
     root_params[1].DescriptorTable.pDescriptorRanges = &desc_range;
     root_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    // How the pixel shader has to write its colors for this back buffer.
+    root_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_params[2].Constants.ShaderRegister = 1;
+    root_params[2].Constants.RegisterSpace = 0;
+    root_params[2].Constants.Num32BitValues = 4;
+    root_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     // Clamped: an image's edge doesn't blend with the opposite one.
     D3D12_STATIC_SAMPLER_DESC sampler_desc{};
@@ -123,7 +270,7 @@ void D3D12Renderer::create_pipeline(DXGI_FORMAT rtv_format) {
     sampler_desc.RegisterSpace = 0;
 
     D3D12_ROOT_SIGNATURE_DESC sig_desc{};
-    sig_desc.NumParameters = 2;
+    sig_desc.NumParameters = 3;
     sig_desc.pParameters = root_params;
     sig_desc.NumStaticSamplers = 1;
     sig_desc.pStaticSamplers = &sampler_desc;
@@ -308,6 +455,15 @@ void D3D12Renderer::draw_mesh(ID3D12GraphicsCommandList* cmd_list, UINT backbuff
     cmd_list->SetGraphicsRootSignature(m_root_signature.Get());
     cmd_list->SetGraphicsRoot32BitConstants(0, 16, mvp, 0);
 
+    // The shader writes the color space the back buffer is in, whatever the scripts wrote theirs in.
+    const auto mode = (UINT32)active_mode();
+    const auto white_nits = active_white_nits((int)mode);
+
+    UINT32 hud_constants[4]{};
+    hud_constants[0] = mode;
+    std::memcpy(&hud_constants[1], &white_nits, sizeof(white_nits));
+    cmd_list->SetGraphicsRoot32BitConstants(2, 4, hud_constants, 0);
+
     cmd_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd_list->IASetVertexBuffers(0, 1, &m_mesh_buffer.vertices);
     cmd_list->IASetIndexBuffer(&m_mesh_buffer.indices);
@@ -325,6 +481,9 @@ void D3D12Renderer::draw_mesh(ID3D12GraphicsCommandList* cmd_list, UINT backbuff
 }
 
 void D3D12Renderer::render(std::function<void(D2DPainter&)> draw_fn, bool update_d2d) {
+    // The game can switch HDR on or off without a device reset, and the back buffer changes with it.
+    detect_target(false);
+
     const auto bb_index = m_swapchain->GetCurrentBackBufferIndex();
     const auto slot = bb_index % m_cmd_contexts.size();
     auto& cmd_context = *m_cmd_contexts[slot];

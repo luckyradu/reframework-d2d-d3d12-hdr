@@ -10,6 +10,28 @@ The original draws with Direct2D, which runs on top of D3D11On12, and that doesn
 
 Scripts and drawing no longer wait on each other, and new images or text never make the game's GPU queue wait. Using the API wrong, like drawing outside a draw function, passing `nil` fonts, images or text, or passing text that isn't valid UTF-8, raises a Lua error instead of crashing the game.
 
+## HDR
+The plugin draws into the game's own back buffer, so it has to write whatever color space that back buffer is in. It reads the swap chain's format and writes sRGB, scRGB or HDR10 accordingly:
+
+- `R16G16B16A16_FLOAT` is treated as scRGB: linear light, where 1.0 is 80 nits.
+- `R10G10B10A2_UNORM` is treated as HDR10: PQ-encoded BT.2020, where 1.0 is 10000 nits.
+- Anything else is treated as gamma-encoded sRGB and drawn exactly as before.
+
+Scripts don't change: colors are still `0xAARRGGBB` in sRGB, and the plugin converts them, along with the colors it takes from glyphs and images. A script's white is 203 nits in HDR10 (BT.2408's graphics white) and 80 in scRGB (that space's own white). Alpha is still premultiplied, and blending still happens in the back buffer's own encoding, as it did in sRGB before.
+
+Two things about it are worth knowing:
+
+- No version of DXGI can be asked which color space a swap chain is in, so the format decides: 10 bits per channel is taken for HDR10 when the swap chain supports it. A game that keeps its 10 bit back buffer while HDR is off, or that switches HDR without replacing its swap chain, can end up drawn the wrong way. `d2d.detail.set_hdr_mode("sdr")` or `("hdr10")` is the answer to both, and the plugin's menu has a drop-down for it.
+- REFramework's own menu is drawn by REFramework, not by this plugin, so it stays as it is.
+
+The knobs are on the `d2d.detail` table and in the plugin's REFramework menu, saved to `reframework-d2d.json`:
+
+```lua
+d2d.detail.get_hdr()          -- { mode = "HDR10", detected = "HDR10", format = "R10G10B10A2_UNORM", white_nits = 203, ... }
+d2d.detail.set_hdr_mode("auto")    -- "auto", "sdr", "scrgb" or "hdr10"
+d2d.detail.set_hdr_white(203)      -- what a script's white is worth, in nits
+```
+
 ## Installing
 Copy `reframework-d2d.dll` to `<gamedir>\reframework\plugins` and `scripts\autorun\reframework-d2d.lua` to
 `<gamedir>\reframework\autorun`.
